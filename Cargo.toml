@@ -1,0 +1,29 @@
+[package]
+name = "viking-download-manager"
+version = "0.1.0"
+edition = "2021"
+authors = ["xyvenqorix"]
+description = "Gestor de descargas ligero y rápido escrito en Rust"
+license = "MIT"
+repository = "https://github.com/MR-Rodolfo/vikingfileDownloadManager"
+homepage = "https://xyvenqorix.vercel.app"
+readme = "README.md"
+build = "build.rs"
+
+[dependencies]
+# Interfaz gráfica ligera (OpenGL). Versión fijada para que la API no cambie.
+eframe = { version = "=0.29.1", default-features = false, features = ["default_fonts", "glow"] }
+# HTTP bloqueante; en Windows usa Schannel (no necesita OpenSSL).
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
+# Portapapeles
+arboard = { version = "3", default-features = false }
+
+[build-dependencies]
+embed-resource = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
