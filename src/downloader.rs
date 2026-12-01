@@ -1,11 +1,12 @@
 //! Motor de descarga: HTTP/HTTPS con reanudación (Range), pausa y cancelación.
-//! Incluye un resolvedor para enlaces de MediaFire. Para soportar más sitios
-//! agrega una función en `resolve()`.
+//! Incluye resolvedores para MediaFire y Mega (con descifrado), y delega los torrent/magnet
+//! en `torrent.rs`. Para soportar más sitios agrega una función en `resolve()`.
 //!
 //! Si un enlace caduca (en cualquier sitio), la tarea pasa a `EXPIRED`; al reanudar se
 //! prueba otra vez y, si sigue caducado, pasa a `WAITING` (espera un enlace nuevo del
 //! mismo archivo y continúa desde el `.part`).
 
+use crate::mega;
 use crate::util::*;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -67,7 +68,7 @@ impl Shared {
     }
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
     Paused,
     Canceled,
@@ -83,7 +84,11 @@ pub fn remove_part(dir: &Path, filename: &Option<String>) {
 /// Lanza la descarga en un hilo propio.
 pub fn spawn(shared: Arc<Shared>, url: String, dir: PathBuf) {
     std::thread::spawn(move || {
-        let res = download(&shared, &url, &dir);
+        let res = if crate::links::is_torrent(&url) {
+            run_torrent(&shared, &url, &dir)
+        } else {
+            download(&shared, &url, &dir)
+        };
         match res {
             Ok(Outcome::Done) => shared.state.store(DONE, Ordering::SeqCst),
             Ok(Outcome::Paused) => shared.state.store(PAUSED, Ordering::SeqCst),
@@ -111,6 +116,27 @@ pub fn spawn(shared: Arc<Shared>, url: String, dir: PathBuf) {
     });
 }
 
+#[cfg(feature = "torrent")]
+fn run_torrent(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
+    crate::torrent::run(shared, url, dir)
+}
+
+#[cfg(not(feature = "torrent"))]
+fn run_torrent(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
+    let _ = (shared, url, dir);
+    Err("Esta versión se compiló sin soporte torrent. Vuelve a compilar con \
+         la característica `torrent` (ver compilador/COMO_COMPILAR.txt)."
+        .to_string())
+}
+
+/// Resultado de resolver un enlace: la URL directa y, si hace falta, cómo descifrarla.
+struct Resolved {
+    url: String,
+    mega: Option<mega::MegaKey>,
+    /// Nombre de archivo conocido de antemano (Mega).
+    name: Option<String>,
+}
+
 fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
     fs::create_dir_all(dir).map_err(|e| format!("No se pudo crear la carpeta: {e}"))?;
 
@@ -121,7 +147,8 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let direct = resolve(&client, url)?;
+    let resolved = resolve(&client, url)?;
+    let direct = resolved.url.clone();
 
     if shared.ctrl.load(Ordering::Relaxed) == CTRL_CANCEL {
         return Ok(Outcome::Canceled);
@@ -155,6 +182,12 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
             remove_part(dir, &name);
             continue;
         }
+        // 509 = límite de transferencia agotado (Mega y otros): no es un enlace caducado.
+        if resp.status().as_u16() == 509 {
+            return Err("Se agotó el límite de transferencia del servidor (error 509). \
+                        Espera unas horas o cambia de red/IP y pulsa Reintentar."
+                .to_string());
+        }
         // Enlace caducado, sin permiso o ya inexistente (en cualquier sitio, cada servidor
         // avisa con un código distinto: 400, 401, 403, 404, 410...): se pedirá uno nuevo.
         // Se excluye 429 (demasiadas peticiones), que no significa que el enlace caducó.
@@ -187,11 +220,15 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
 
     // Nombre de archivo (solo la primera vez).
     if name.is_none() {
-        let fname = resp
-            .headers()
-            .get(CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_disposition)
+        let fname = resolved
+            .name
+            .clone()
+            .or_else(|| {
+                resp.headers()
+                    .get(CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_disposition)
+            })
             .or_else(|| {
                 resp.url()
                     .path_segments()
@@ -259,6 +296,9 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
     shared.state.store(DOWNLOADING, Ordering::SeqCst);
     shared.retried.store(false, Ordering::SeqCst);
 
+    // Mega: el contenido llega cifrado; se descifra al vuelo desde la posición `start`.
+    let mut cipher = resolved.mega.as_ref().map(|k| mega::new_cipher(k, start));
+
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_t = Instant::now();
     let mut last_b = done;
@@ -282,6 +322,9 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
             .map_err(|e| format!("Error de red: {e}"))?;
         if n == 0 {
             break;
+        }
+        if let Some(c) = cipher.as_mut() {
+            mega::apply(c, &mut buf[..n]);
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("Error al escribir en disco: {e}"))?;
@@ -317,8 +360,14 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
 // ----------------------------------------------------------------------------
 
 /// Convierte el enlace pegado en un enlace directo de descarga.
-fn resolve(client: &Client, url: &str) -> Result<String, String> {
+fn resolve(client: &Client, url: &str) -> Result<Resolved, String> {
     let lower = url.to_ascii_lowercase();
+
+    if crate::links::is_mega(url) {
+        let m = mega::resolve(client, url)?;
+        return Ok(Resolved { url: m.url, mega: Some(m.key), name: m.name });
+    }
+
     if lower.contains("mediafire.com/")
         && (lower.contains("/file/") || lower.contains("/view/") || lower.contains("/file_premium/"))
     {
@@ -327,13 +376,15 @@ fn resolve(client: &Client, url: &str) -> Result<String, String> {
             .send()
             .and_then(|r| r.text())
             .map_err(|e| format!("No se pudo leer la página de MediaFire: {e}"))?;
-        return extract_mediafire(&html).ok_or_else(|| {
+        let direct = extract_mediafire(&html).ok_or_else(|| {
             "No se encontró el enlace directo en MediaFire (¿archivo eliminado o con captcha?)."
                 .to_string()
-        });
+        })?;
+        return Ok(Resolved { url: direct, mega: None, name: None });
     }
+
     // Aquí se pueden añadir más sitios (Google Drive, etc.).
-    Ok(url.to_string())
+    Ok(Resolved { url: url.to_string(), mega: None, name: None })
 }
 
 fn extract_mediafire(html: &str) -> Option<String> {

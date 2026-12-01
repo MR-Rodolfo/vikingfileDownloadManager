@@ -2,6 +2,7 @@
 //! Corre en hilos propios, así funciona aunque la ventana esté minimizada.
 
 use crate::downloader::*;
+use crate::links;
 use crate::persist;
 use crate::util::{default_download_dir, open_url, shorten};
 use std::path::PathBuf;
@@ -75,36 +76,39 @@ impl Core {
             .map(|(m, _)| m.clone())
     }
 
-    /// Añade todos los enlaces http(s) encontrados en `text`. Devuelve cuántos.
-    /// Si hay una descarga esperando un enlace nuevo, el primer enlace se lo da a ella.
+    /// Añade los enlaces encontrados en `text` (pegados a mano). Devuelve cuántos.
+    /// Reconoce http(s), magnet:?xt=urn:..., Mega y enlaces escritos sin `https://`.
     pub fn add_urls(&self, text: &str) -> usize {
+        self.add_inner(text, false)
+    }
+
+    /// Igual, pero para lo que se copia (Ctrl+C): solo acepta sitios conocidos sin `https://`.
+    pub fn add_clipboard(&self, text: &str) -> usize {
+        self.add_inner(text, true)
+    }
+
+    /// Si hay una descarga esperando un enlace nuevo, el primer enlace del mismo tipo se lo da a ella.
+    fn add_inner(&self, text: &str, from_clipboard: bool) -> usize {
         let dir = self.dir.lock().unwrap().clone();
         let mut added = 0;
         let mut applied = 0;
         let mut dups = 0;
-        let mut torrent = false;
         {
             let mut tasks = self.tasks.lock().unwrap();
             for raw in text.split_whitespace() {
-                let tok = raw.trim_matches(|c: char| {
+                let trimmed = raw.trim_matches(|c: char| {
                     matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')
                 });
-                let lower = tok.to_ascii_lowercase();
-                let base = lower.split(|c: char| c == '?' || c == '#').next().unwrap_or("");
-                if lower.starts_with("magnet:") || (lower.starts_with("http") && base.ends_with(".torrent")) {
-                    torrent = true;
-                    continue;
-                }
-                if !(lower.starts_with("http://") || lower.starts_with("https://")) || tok.len() < 10 {
-                    continue;
-                }
+                let Some(tok) = links::normalize_link(trimmed, from_clipboard) else { continue };
+
                 // ¿Hay una descarga esperando un enlace nuevo? Se lo damos a ella y sigue donde se quedó.
-                if let Some(i) = tasks
-                    .iter()
-                    .position(|t| t.shared.state.load(SeqCst) == WAITING && t.url != tok)
-                {
+                if let Some(i) = tasks.iter().position(|t| {
+                    t.shared.state.load(SeqCst) == WAITING
+                        && t.url != tok
+                        && links::kind(&t.url) == links::kind(&tok)
+                }) {
                     let t = &mut tasks[i];
-                    t.url = tok.to_string();
+                    t.url = tok.clone();
                     t.shared.info.lock().unwrap().error = None;
                     t.shared.ctrl.store(CTRL_RUN, SeqCst);
                     t.shared.retried.store(true, SeqCst);
@@ -120,8 +124,8 @@ impl Core {
                 let id = self.next_id.fetch_add(1, SeqCst);
                 tasks.push(Task {
                     id,
-                    url: tok.to_string(),
-                    origin: tok.to_string(),
+                    url: tok.clone(),
+                    origin: tok,
                     dir: dir.clone(),
                     shared: Shared::new(),
                 });
@@ -132,8 +136,6 @@ impl Core {
             self.notify("Enlace nuevo recibido: la descarga continúa donde se quedó");
         } else if added > 0 {
             self.notify(format!("Añadidos {added} enlace(s) a la cola"));
-        } else if torrent {
-            self.notify("Torrent/magnet aún no está soportado en esta versión");
         } else if dups > 0 {
             self.notify("Ese enlace ya está en la lista");
         }
@@ -166,6 +168,7 @@ impl Core {
     }
 
     /// Arranca tareas en cola respetando el máximo de descargas simultáneas.
+    /// Torrent y Mega tienen prioridad sobre el resto.
     pub fn tick(&self) {
         let max = self.max_parallel.load(Relaxed).max(1);
         let tasks = self.tasks.lock().unwrap();
@@ -194,7 +197,11 @@ impl Core {
             .filter(|t| matches!(t.shared.state.load(SeqCst), CONNECTING | DOWNLOADING))
             .count();
         let mut free = max.saturating_sub(active);
-        for t in tasks.iter() {
+
+        // Orden de arranque: primero torrent/Mega, después el resto (cada grupo en su orden).
+        let mut order: Vec<&Task> = tasks.iter().collect();
+        order.sort_by_key(|t| if links::is_priority(&t.url) { 0u8 } else { 1u8 });
+        for t in order {
             if free == 0 {
                 break;
             }
@@ -321,7 +328,7 @@ impl Core {
     }
 
     /// Recupera las descargas guardadas. Las que estaban a medias quedan en pausa,
-    /// listas para pulsar «Reanudar» y seguir desde el .part.
+    /// listas para pulsar «Reanudar» y seguir desde el .part (o, en torrent, desde lo ya bajado).
     fn load_state(&self) {
         let Ok(text) = std::fs::read_to_string(persist::state_path()) else { return };
         let mut lines = text.lines();
@@ -375,11 +382,16 @@ impl Core {
             }
 
             if f[2] == "D" {
-                // Completada: solo se conserva si el archivo todavía existe.
+                // Completada: solo se conserva si el archivo (o la carpeta del torrent) todavía existe.
                 match std::fs::metadata(&final_path) {
                     Ok(m) if m.is_file() => {
                         shared.downloaded.store(m.len(), Relaxed);
                         shared.total.store(m.len(), Relaxed);
+                        shared.state.store(DONE, SeqCst);
+                    }
+                    Ok(m) if m.is_dir() => {
+                        shared.downloaded.store(total, Relaxed);
+                        shared.total.store(total, Relaxed);
                         shared.state.store(DONE, SeqCst);
                     }
                     _ => continue,
@@ -442,7 +454,7 @@ pub fn start_background(core: Arc<Core>) {
             }
             last = text.clone();
             if core.auto_clip.load(Relaxed) && text.len() < 20_000 {
-                core.add_urls(&text);
+                core.add_clipboard(&text);
             }
         }
     });

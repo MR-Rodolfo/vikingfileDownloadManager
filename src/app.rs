@@ -54,7 +54,7 @@ impl App {
             .ok()
             .and_then(|mut c| c.get_text().ok())
             .unwrap_or_default();
-        if self.core.add_urls(&text) == 0 && !text.contains("http") {
+        if self.core.add_urls(&text) == 0 && text.trim().is_empty() {
             self.core.notify("No hay ningún enlace en el portapapeles");
         }
     }
@@ -248,13 +248,15 @@ impl App {
                 ui.label("Claude (Anthropic) - asistente de desarrollo");
                 ui.separator();
                 ui.label(RichText::new("Funciones").strong());
-                ui.label("- Enlaces directos HTTP/HTTPS con reanudación");
+                ui.label("- Torrent: enlaces magnet:?xt=urn: y archivos .torrent");
+                ui.label("- Mega (mega.nz): archivos, con descifrado automático");
+                ui.label("- Enlaces directos HTTP/HTTPS con reanudación (también sin escribir https://)");
                 ui.label("- MediaFire (resolución automática del enlace)");
                 ui.label("- Detección de enlaces al copiar (Ctrl+C)");
-                ui.label("- Cola, pausa, reanudar y cancelar");
+                ui.label("- Cola (Torrent y Mega primero), pausa, reanudar y cancelar");
                 ui.label("- Las descargas se guardan: al reabrir continúan donde se quedaron");
                 ui.label("- Enlace caducado: abre el navegador y sigue con el enlace nuevo");
-                ui.label(RichText::new("- Torrent/magnet: próximamente").weak());
+                ui.label(RichText::new("- Carpetas de Mega: aún no").weak());
                 ui.separator();
                 ui.label(RichText::new("Licencia MIT  -  (c) 2026 xyvenqorix").small().weak());
             });
@@ -291,7 +293,7 @@ impl eframe::App for App {
                     egui::TextEdit::multiline(&mut self.input)
                         .desired_rows(2)
                         .desired_width(w)
-                        .hint_text("Pega uno o varios enlaces (uno por línea)..."),
+                        .hint_text("Pega enlaces: http, magnet:?xt=urn:, mega.nz ... (uno por línea)"),
                 );
                 ui.vertical(|ui| {
                     let add = egui::Button::new(RichText::new("Añadir").strong().color(Color32::WHITE))
@@ -301,7 +303,7 @@ impl eframe::App for App {
                         if self.core.add_urls(&self.input) > 0 {
                             self.input.clear();
                         } else if !self.input.trim().is_empty() {
-                            self.core.notify("No se encontró ningún enlace http(s) válido");
+                            self.core.notify("No se encontró ningún enlace válido (http, magnet:, mega.nz...)");
                         }
                     }
                     if ui.add(egui::Button::new("Limpiar").min_size(egui::vec2(90.0, 24.0))).clicked() {
