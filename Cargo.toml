@@ -10,6 +10,13 @@ homepage = "https://xyvenqorix.vercel.app"
 readme = "README.md"
 build = "build.rs"
 
+[features]
+default = ["torrent"]
+# Soporte torrent/magnet (librqbit). Si no compila en tu equipo, usa:
+#   cargo build --release --target x86_64-pc-windows-gnu --no-default-features
+# (HTTP, MediaFire y Mega siguen funcionando; solo se pierde el torrent).
+torrent = ["dep:librqbit", "dep:tokio"]
+
 [dependencies]
 # Interfaz gráfica ligera (OpenGL). Versión fijada para que la API no cambie.
 eframe = { version = "=0.29.1", default-features = false, features = ["default_fonts", "glow"] }
@@ -17,6 +24,12 @@ eframe = { version = "=0.29.1", default-features = false, features = ["default_f
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 # Portapapeles
 arboard = { version = "3", default-features = false }
+# Mega: descifrado AES-128-CTR / CBC (Rust puro)
+aes = "0.8"
+ctr = "0.9"
+# Torrent / magnet (opcional)
+librqbit = { version = "9", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "time"], optional = true }
 
 [build-dependencies]
 embed-resource = "2"

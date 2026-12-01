@@ -4,7 +4,11 @@ mod app;
 mod manager;
 mod downloader;
 mod iconart;
+mod links;
+mod mega;
 mod persist;
+#[cfg(feature = "torrent")]
+mod torrent;
 mod util;
 
 use eframe::egui;
