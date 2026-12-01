@@ -2,6 +2,8 @@
 
 Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rápido y con interfaz moderna (egui).
 
+<a href="https://github.com/MR-Rodolfo/vikingfileDownloadManager/releases/tag/vikingfileDownloadManagerv1.2">Releases</a>
+
 ## Características
 
 - Descargas HTTP/HTTPS con **barra de progreso**, velocidad y tiempo restante.
