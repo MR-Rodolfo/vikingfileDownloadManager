@@ -6,12 +6,17 @@ Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rá
 
 ## Características
 
-- Descargas HTTP/HTTPS con **barra de progreso**, velocidad y tiempo restante.
+- Descargas con **barra de progreso**, velocidad y tiempo restante.
+- **Torrent / magnet** (`magnet:?xt=urn:...` y archivos `.torrent`).
+- **Mega** (`mega.nz`), con descifrado automático.
+- **MediaFire** y cualquier **enlace directo http/https**.
+- Reconoce enlaces **sin escribir `https://`** (`mega.nz/file/...`, `www.sitio.com/archivo.zip`).
 - **Detecta enlaces al copiar (Ctrl+C)** mientras la app está abierta y los agrega solos.
 - También puedes **pegar uno o varios enlaces** (uno por línea).
-- **Pausar, reanudar y cancelar**. La reanudación usa `Range`, así que continúa donde se quedó (incluso tras reiniciar la app, si el `.part` sigue en la carpeta).
-- **Cola** con número de descargas simultáneas configurable (1-8).
-- Resolución automática de enlaces de **MediaFire**.
+- **Pausar, reanudar y cancelar**. La reanudación usa `Range`, así que continúa donde se quedó.
+- **Se guarda todo**: al cerrar y reabrir, las descargas siguen en la lista y continúan donde se quedaron.
+- **Enlace caducado**: la app abre el navegador y sigue con el enlace nuevo, sin perder lo descargado.
+- **Cola** con número de descargas simultáneas configurable (1-8). Torrent y Mega van primero.
 - Carpeta de destino configurable, botones *Abrir* / *Abrir carpeta*.
 - Ventana **Acerca de** con información del creador.
 - Icono propio generado por código (no hay archivos binarios en el repo).
@@ -22,8 +27,12 @@ Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rá
 |---|---|
 | Enlaces directos http/https | Soportado |
 | MediaFire (`/file/...`) | Soportado (si MediaFire no pide captcha) |
-| Torrent / magnet | **No soportado todavía** (la app avisa) |
-| Google Drive, Mega, etc. | Pendiente |
+| Mega (archivos) | Soportado. Carpetas de Mega: pendiente |
+| Torrent / magnet | Soportado (solo descarga, sin seeding) |
+| Google Drive, Dropbox, etc. | Pendiente |
+
+> Mega y torrent usan librerías externas y **aún están poco probadas**. Si algo falla, abre un Issue con el mensaje de error.
+> Mega limita la transferencia por IP: si se agota, la app lo avisa y puedes reintentar más tarde.
 
 Para añadir otro sitio, agrega un resolvedor en `resolve()` de `src/downloader.rs`.
 
@@ -43,6 +52,8 @@ Guía completa con solución de problemas: [`compilador/COMO_COMPILAR.txt`](comp
 powershell -ExecutionPolicy Bypass -File .\compilador\compilar.ps1
 ```
 
+La primera vez tarda bastante (el torrent trae muchas librerías). Si la compilación con torrent falla, el script reintenta solo **sin torrent** (HTTP, MediaFire y Mega siguen funcionando). Para compilar sin torrent a mano: `cargo build --release --target x86_64-pc-windows-gnu --no-default-features`.
+
 El ejecutable queda en:
 
 ```
@@ -56,8 +67,12 @@ El icono se incrusta en el `.exe` automáticamente.
 ```
 src/main.rs        Punto de entrada y ventana
 src/app.rs         Interfaz (egui)
-src/manager.rs     Cola, control de tareas y monitor del portapapeles
+src/manager.rs     Cola, control de tareas, guardado y monitor del portapapeles
 src/downloader.rs  Motor de descarga (Range, pausa, cancelar, MediaFire)
+src/mega.rs        Mega: API, clave y descifrado
+src/torrent.rs     Torrent/magnet (librqbit, opcional)
+src/links.rs       Reconocimiento de enlaces (http, magnet, Mega, sin https)
+src/persist.rs     Guardado del estado en disco
 src/util.rs        Utilidades
 src/iconart.rs     Icono dibujado por código
 build.rs           Genera e incrusta el .ico y datos de versión
@@ -66,8 +81,7 @@ compilador/        Script y guía paso a paso para compilar
 
 ## Notas
 
-- Si cierras la app, las descargas en curso se detienen; los `.part` se conservan.
-- La lista de descargas no se guarda entre sesiones (por ahora).
+- La lista de descargas y los ajustes se guardan en `%APPDATA%\VikingDownloadManager\`.
 - Usa esta herramienta solo con contenido que tengas derecho a descargar.
 
 ## Autores
@@ -81,4 +95,4 @@ compilador/        Script y guía paso a paso para compilar
 
 ## Licencia
 
-[MIT](LICENSE) 
+[MIT](LICENSE)
