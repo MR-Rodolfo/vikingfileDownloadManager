@@ -1,0 +1,330 @@
+//! Motor de descarga: HTTP/HTTPS con reanudación (Range), pausa y cancelación.
+//! Incluye un resolvedor para enlaces de MediaFire. Para soportar más sitios
+//! agrega una función en `resolve()`.
+
+use crate::util::*;
+use reqwest::blocking::Client;
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const QUEUED: u8 = 0;
+pub const CONNECTING: u8 = 1;
+pub const DOWNLOADING: u8 = 2;
+pub const PAUSED: u8 = 3;
+pub const DONE: u8 = 4;
+pub const ERROR: u8 = 5;
+pub const CANCELED: u8 = 6;
+
+pub const CTRL_RUN: u8 = 0;
+pub const CTRL_PAUSE: u8 = 1;
+pub const CTRL_CANCEL: u8 = 2;
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VikingDownloadManager/0.1";
+
+#[derive(Default)]
+pub struct Info {
+    pub filename: Option<String>,
+    pub final_path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+pub struct Shared {
+    pub state: AtomicU8,
+    pub ctrl: AtomicU8,
+    pub downloaded: AtomicU64,
+    pub total: AtomicU64,
+    pub speed: AtomicU64,
+    pub info: Mutex<Info>,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicU8::new(QUEUED),
+            ctrl: AtomicU8::new(CTRL_RUN),
+            downloaded: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            speed: AtomicU64::new(0),
+            info: Mutex::new(Info::default()),
+        })
+    }
+}
+
+enum Outcome {
+    Done,
+    Paused,
+    Canceled,
+}
+
+pub fn remove_part(dir: &Path, filename: &Option<String>) {
+    if let Some(n) = filename {
+        let _ = fs::remove_file(dir.join(format!("{n}.part")));
+    }
+}
+
+/// Lanza la descarga en un hilo propio.
+pub fn spawn(shared: Arc<Shared>, url: String, dir: PathBuf) {
+    std::thread::spawn(move || {
+        let res = download(&shared, &url, &dir);
+        match res {
+            Ok(Outcome::Done) => shared.state.store(DONE, Ordering::SeqCst),
+            Ok(Outcome::Paused) => shared.state.store(PAUSED, Ordering::SeqCst),
+            Ok(Outcome::Canceled) => shared.state.store(CANCELED, Ordering::SeqCst),
+            Err(e) => {
+                shared.info.lock().unwrap().error = Some(e);
+                shared.state.store(ERROR, Ordering::SeqCst);
+            }
+        }
+        shared.speed.store(0, Ordering::Relaxed);
+    });
+}
+
+fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("No se pudo crear la carpeta: {e}"))?;
+
+    let client = Client::builder()
+        .user_agent(UA)
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(None::<Duration>)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let direct = resolve(&client, url)?;
+
+    if shared.ctrl.load(Ordering::Relaxed) == CTRL_CANCEL {
+        return Ok(Outcome::Canceled);
+    }
+    if shared.ctrl.load(Ordering::Relaxed) == CTRL_PAUSE {
+        return Ok(Outcome::Paused);
+    }
+
+    let mut name = shared.info.lock().unwrap().filename.clone();
+    let mut retried = false;
+
+    // Conexión (con Range si ya hay un .part de una sesión anterior).
+    let (mut resp, part_len) = loop {
+        let part_len = name
+            .as_ref()
+            .map(|n| {
+                fs::metadata(dir.join(format!("{n}.part")))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let mut req = client.get(&direct);
+        if part_len > 0 {
+            req = req.header(RANGE, format!("bytes={part_len}-"));
+        }
+        let resp = req
+            .send()
+            .map_err(|e| format!("No se pudo conectar: {e}"))?;
+        if resp.status().as_u16() == 416 && part_len > 0 && !retried {
+            retried = true;
+            remove_part(dir, &name);
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("El servidor respondió con error {}", resp.status()));
+        }
+        break (resp, part_len);
+    };
+
+    let partial = resp.status().as_u16() == 206;
+
+    let is_html = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|c| c.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
+    if is_html {
+        return Err("El enlace devuelve una página web, no un archivo (puede requerir \
+                    inicio de sesión/captcha, haber expirado o no estar soportado aún)."
+            .to_string());
+    }
+
+    // Nombre de archivo (solo la primera vez).
+    if name.is_none() {
+        let fname = resp
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_disposition)
+            .or_else(|| {
+                resp.url()
+                    .path_segments()
+                    .and_then(|s| s.last())
+                    .map(percent_decode)
+            })
+            .unwrap_or_default();
+        let fname = sanitize_filename(&fname);
+        let final_path = unique_path(dir, &fname);
+        let n = final_path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or(fname);
+        {
+            let mut i = shared.info.lock().unwrap();
+            i.filename = Some(n.clone());
+            i.final_path = Some(final_path);
+        }
+        name = Some(n);
+    }
+    let name = name.unwrap();
+    let part_path = dir.join(format!("{name}.part"));
+    let final_path = shared
+        .info
+        .lock()
+        .unwrap()
+        .final_path
+        .clone()
+        .unwrap_or_else(|| dir.join(&name));
+
+    let start = if partial { part_len } else { 0 };
+    let total = if partial {
+        resp.headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit('/').next())
+            .and_then(|t| t.trim().parse::<u64>().ok())
+            .or_else(|| resp.content_length().map(|l| l + start))
+            .unwrap_or(0)
+    } else {
+        resp.content_length().unwrap_or(0)
+    };
+
+    let opened = if partial && start > 0 {
+        OpenOptions::new().append(true).open(&part_path)
+    } else {
+        File::create(&part_path)
+    };
+    let mut file = opened.map_err(|e| format!("No se pudo abrir el archivo: {e}"))?;
+
+    let mut done = start;
+    shared.downloaded.store(done, Ordering::Relaxed);
+    shared.total.store(total, Ordering::Relaxed);
+    shared.state.store(DOWNLOADING, Ordering::SeqCst);
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last_t = Instant::now();
+    let mut last_b = done;
+
+    loop {
+        match shared.ctrl.load(Ordering::Relaxed) {
+            CTRL_PAUSE => {
+                let _ = file.flush();
+                return Ok(Outcome::Paused);
+            }
+            CTRL_CANCEL => {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                return Ok(Outcome::Canceled);
+            }
+            _ => {}
+        }
+
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("Error de red: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Error al escribir en disco: {e}"))?;
+        done += n as u64;
+        shared.downloaded.store(done, Ordering::Relaxed);
+
+        let el = last_t.elapsed();
+        if el >= Duration::from_millis(500) {
+            let sp = (done - last_b) as f64 / el.as_secs_f64();
+            shared.speed.store(sp as u64, Ordering::Relaxed);
+            last_t = Instant::now();
+            last_b = done;
+        }
+    }
+
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+
+    if total > 0 && done < total {
+        return Err("La descarga terminó incompleta; pulsa Reintentar para continuar.".to_string());
+    }
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("No se pudo finalizar el archivo: {e}"))?;
+    shared.downloaded.store(done, Ordering::Relaxed);
+    if total == 0 {
+        shared.total.store(done, Ordering::Relaxed);
+    }
+    Ok(Outcome::Done)
+}
+
+// ----------------------------------------------------------------------------
+// Resolvedores de enlaces
+// ----------------------------------------------------------------------------
+
+/// Convierte el enlace pegado en un enlace directo de descarga.
+fn resolve(client: &Client, url: &str) -> Result<String, String> {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("mediafire.com/")
+        && (lower.contains("/file/") || lower.contains("/view/") || lower.contains("/file_premium/"))
+    {
+        let html = client
+            .get(url)
+            .send()
+            .and_then(|r| r.text())
+            .map_err(|e| format!("No se pudo leer la página de MediaFire: {e}"))?;
+        return extract_mediafire(&html).ok_or_else(|| {
+            "No se encontró el enlace directo en MediaFire (¿archivo eliminado o con captcha?)."
+                .to_string()
+        });
+    }
+    // Aquí se pueden añadir más sitios (Google Drive, etc.).
+    Ok(url.to_string())
+}
+
+fn extract_mediafire(html: &str) -> Option<String> {
+    // Formato nuevo: enlace ofuscado en base64.
+    let key = "data-scrambled-url=\"";
+    if let Some(i) = html.find(key) {
+        let rest = &html[i + key.len()..];
+        if let Some(end) = rest.find('"') {
+            if let Some(bytes) = base64_decode(&rest[..end]) {
+                if let Ok(s) = String::from_utf8(bytes) {
+                    if s.starts_with("http") {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    // Formato clásico: href directo.
+    let key = "https://download";
+    if let Some(i) = html.find(key) {
+        let rest = &html[i..];
+        let end = rest.find(|c: char| c == '"' || c == '\'' || c == '<' || c == ' ')?;
+        return Some(rest[..end].replace("&amp;", "&"));
+    }
+    None
+}
+
+fn parse_content_disposition(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    if let Some(i) = lower.find("filename*=") {
+        let rest = v[i + 10..].split(';').next()?.trim();
+        if let Some(p) = rest.rfind('\'') {
+            return Some(percent_decode(rest[p + 1..].trim_matches('"')));
+        }
+    }
+    if let Some(i) = lower.find("filename=") {
+        let val = v[i + 9..].split(';').next()?.trim().trim_matches('"');
+        if !val.is_empty() {
+            return Some(percent_decode(val));
+        }
+    }
+    None
+}
