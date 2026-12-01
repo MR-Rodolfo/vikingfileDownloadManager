@@ -2,9 +2,9 @@
 //! Incluye un resolvedor para enlaces de MediaFire. Para soportar más sitios
 //! agrega una función en `resolve()`.
 //!
-//! Si un enlace caduca, la tarea pasa a `EXPIRED`; al reanudar se prueba otra vez
-//! y, si sigue caducado, pasa a `WAITING` (espera un enlace nuevo del mismo archivo
-//! y continúa desde el `.part`).
+//! Si un enlace caduca (en cualquier sitio), la tarea pasa a `EXPIRED`; al reanudar se
+//! prueba otra vez y, si sigue caducado, pasa a `WAITING` (espera un enlace nuevo del
+//! mismo archivo y continúa desde el `.part`).
 
 use crate::util::*;
 use reqwest::blocking::Client;
@@ -155,8 +155,10 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
             remove_part(dir, &name);
             continue;
         }
-        // Enlace caducado, sin permiso o ya inexistente: se pedirá uno nuevo.
-        if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) {
+        // Enlace caducado, sin permiso o ya inexistente (en cualquier sitio, cada servidor
+        // avisa con un código distinto: 400, 401, 403, 404, 410...): se pedirá uno nuevo.
+        // Se excluye 429 (demasiadas peticiones), que no significa que el enlace caducó.
+        if resp.status().is_client_error() && resp.status().as_u16() != 429 {
             return Ok(Outcome::Expired);
         }
         if !resp.status().is_success() {
