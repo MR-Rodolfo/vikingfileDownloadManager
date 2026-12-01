@@ -48,6 +48,17 @@ impl App {
         Self { core, input: String::new(), dir_text, show_about: false, max_parallel, auto_clip }
     }
 
+    /// Pega el enlace nuevo desde el portapapeles (para la descarga que está esperando uno).
+    fn paste_link(&self) {
+        let text = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut c| c.get_text().ok())
+            .unwrap_or_default();
+        if self.core.add_urls(&text) == 0 && !text.contains("http") {
+            self.core.notify("No hay ningún enlace en el portapapeles");
+        }
+    }
+
     fn card(&self, ui: &mut egui::Ui, s: &Snap) {
         let (label, color) = match s.state {
             QUEUED => ("En cola", AMBER),
@@ -56,6 +67,8 @@ impl App {
             PAUSED => ("Pausado", AMBER),
             DONE => ("Completado", GREEN),
             ERROR => ("Error", RED),
+            EXPIRED => ("Enlace caducado", AMBER),
+            WAITING => ("Esperando enlace nuevo", AMBER),
             _ => ("Cancelado", Color32::GRAY),
         };
         let name = s.filename.clone().unwrap_or_else(|| shorten(&s.url, 60));
@@ -90,9 +103,28 @@ impl App {
                 };
                 ui.add(bar);
 
+                if s.state == WAITING {
+                    let extra = s.error.clone().unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!(
+                            "{extra} Copia el enlace nuevo (Ctrl+C) o pulsa «Pegar enlace»: la descarga continuará donde se quedó."
+                        ))
+                        .color(AMBER)
+                        .small(),
+                    );
+                }
+
                 ui.horizontal(|ui| {
                     let info = match (&s.error, s.state) {
                         (Some(e), ERROR) => RichText::new(e.clone()).color(RED).small(),
+                        (Some(e), EXPIRED) => RichText::new(e.clone()).color(AMBER).small(),
+                        (_, WAITING) => RichText::new(format!(
+                            "{} / {}",
+                            fmt_bytes(s.downloaded),
+                            if s.total > 0 { fmt_bytes(s.total) } else { "?".to_string() }
+                        ))
+                        .small()
+                        .weak(),
                         _ => {
                             let mut t = if s.total > 0 {
                                 format!("{} / {}", fmt_bytes(s.downloaded), fmt_bytes(s.total))
@@ -125,6 +157,28 @@ impl App {
                             }
                             if ui.button("Reanudar").clicked() {
                                 self.core.resume(s.id);
+                            }
+                        }
+                        EXPIRED => {
+                            if ui.button("Cancelar").clicked() {
+                                self.core.cancel(s.id);
+                            }
+                            if ui.button("Reanudar").clicked() {
+                                self.core.resume(s.id);
+                            }
+                        }
+                        WAITING => {
+                            if ui.button("Cancelar").clicked() {
+                                self.core.cancel(s.id);
+                            }
+                            if ui.button("Pausar").clicked() {
+                                self.core.pause(s.id);
+                            }
+                            if ui.button("Abrir página").clicked() {
+                                open_url(&s.origin);
+                            }
+                            if ui.button("Pegar enlace").clicked() {
+                                self.paste_link();
                             }
                         }
                         DONE => {
@@ -198,6 +252,8 @@ impl App {
                 ui.label("- MediaFire (resolución automática del enlace)");
                 ui.label("- Detección de enlaces al copiar (Ctrl+C)");
                 ui.label("- Cola, pausa, reanudar y cancelar");
+                ui.label("- Las descargas se guardan: al reabrir continúan donde se quedaron");
+                ui.label("- Enlace caducado: abre el navegador y sigue con el enlace nuevo");
                 ui.label(RichText::new("- Torrent/magnet: próximamente").weak());
                 ui.separator();
                 ui.label(RichText::new("Licencia MIT  -  (c) 2026 xyvenqorix").small().weak());

@@ -4,6 +4,7 @@ mod app;
 mod manager;
 mod downloader;
 mod iconart;
+mod persist;
 mod util;
 
 use eframe::egui;

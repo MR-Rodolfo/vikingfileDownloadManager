@@ -1,6 +1,10 @@
 //! Motor de descarga: HTTP/HTTPS con reanudación (Range), pausa y cancelación.
 //! Incluye un resolvedor para enlaces de MediaFire. Para soportar más sitios
 //! agrega una función en `resolve()`.
+//!
+//! Si un enlace caduca, la tarea pasa a `EXPIRED`; al reanudar se prueba otra vez
+//! y, si sigue caducado, pasa a `WAITING` (espera un enlace nuevo del mismo archivo
+//! y continúa desde el `.part`).
 
 use crate::util::*;
 use reqwest::blocking::Client;
@@ -8,7 +12,7 @@ use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +23,8 @@ pub const PAUSED: u8 = 3;
 pub const DONE: u8 = 4;
 pub const ERROR: u8 = 5;
 pub const CANCELED: u8 = 6;
+pub const EXPIRED: u8 = 7;
+pub const WAITING: u8 = 8;
 
 pub const CTRL_RUN: u8 = 0;
 pub const CTRL_PAUSE: u8 = 1;
@@ -39,6 +45,10 @@ pub struct Shared {
     pub downloaded: AtomicU64,
     pub total: AtomicU64,
     pub speed: AtomicU64,
+    /// El usuario pidió reanudar: si el enlace vuelve a fallar por caducidad, se pide uno nuevo.
+    pub retried: AtomicBool,
+    /// Ya se abrió el navegador para pedir el enlace nuevo.
+    pub browser_opened: AtomicBool,
     pub info: Mutex<Info>,
 }
 
@@ -50,6 +60,8 @@ impl Shared {
             downloaded: AtomicU64::new(0),
             total: AtomicU64::new(0),
             speed: AtomicU64::new(0),
+            retried: AtomicBool::new(false),
+            browser_opened: AtomicBool::new(false),
             info: Mutex::new(Info::default()),
         })
     }
@@ -59,6 +71,7 @@ enum Outcome {
     Done,
     Paused,
     Canceled,
+    Expired,
 }
 
 pub fn remove_part(dir: &Path, filename: &Option<String>) {
@@ -75,6 +88,20 @@ pub fn spawn(shared: Arc<Shared>, url: String, dir: PathBuf) {
             Ok(Outcome::Done) => shared.state.store(DONE, Ordering::SeqCst),
             Ok(Outcome::Paused) => shared.state.store(PAUSED, Ordering::SeqCst),
             Ok(Outcome::Canceled) => shared.state.store(CANCELED, Ordering::SeqCst),
+            Ok(Outcome::Expired) => {
+                {
+                    let mut i = shared.info.lock().unwrap();
+                    if i.error.is_none() {
+                        i.error = Some("El enlace caducó o ya no es válido.".to_string());
+                    }
+                }
+                if shared.retried.swap(false, Ordering::SeqCst) {
+                    shared.browser_opened.store(false, Ordering::SeqCst);
+                    shared.state.store(WAITING, Ordering::SeqCst);
+                } else {
+                    shared.state.store(EXPIRED, Ordering::SeqCst);
+                }
+            }
             Err(e) => {
                 shared.info.lock().unwrap().error = Some(e);
                 shared.state.store(ERROR, Ordering::SeqCst);
@@ -128,6 +155,10 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
             remove_part(dir, &name);
             continue;
         }
+        // Enlace caducado, sin permiso o ya inexistente: se pedirá uno nuevo.
+        if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) {
+            return Ok(Outcome::Expired);
+        }
         if !resp.status().is_success() {
             return Err(format!("El servidor respondió con error {}", resp.status()));
         }
@@ -143,6 +174,10 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
         .map(|c| c.to_ascii_lowercase().starts_with("text/html"))
         .unwrap_or(false);
     if is_html {
+        // Si ya había una descarga empezada, lo normal es que el enlace haya caducado.
+        if name.is_some() {
+            return Ok(Outcome::Expired);
+        }
         return Err("El enlace devuelve una página web, no un archivo (puede requerir \
                     inicio de sesión/captcha, haber expirado o no estar soportado aún)."
             .to_string());
@@ -198,6 +233,17 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
         resp.content_length().unwrap_or(0)
     };
 
+    // Seguridad: si el enlace nuevo es de otro archivo (otro tamaño), no se toca lo ya descargado.
+    let prev_total = shared.total.load(Ordering::Relaxed);
+    if part_len > 0 && prev_total > 0 && total > 0 && prev_total != total {
+        shared.info.lock().unwrap().error = Some(format!(
+            "Ese enlace es de otro archivo (pesa {} y se esperaban {}). Lo ya descargado no se tocó.",
+            fmt_bytes(total),
+            fmt_bytes(prev_total)
+        ));
+        return Ok(Outcome::Expired);
+    }
+
     let opened = if partial && start > 0 {
         OpenOptions::new().append(true).open(&part_path)
     } else {
@@ -209,6 +255,7 @@ fn download(shared: &Shared, url: &str, dir: &Path) -> Result<Outcome, String> {
     shared.downloaded.store(done, Ordering::Relaxed);
     shared.total.store(total, Ordering::Relaxed);
     shared.state.store(DOWNLOADING, Ordering::SeqCst);
+    shared.retried.store(false, Ordering::SeqCst);
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_t = Instant::now();
