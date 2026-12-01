@@ -1,0 +1,55 @@
+=====================================================
+ VIKING DOWNLOAD MANAGER - COMO COMPILAR
+=====================================================
+
+LO QUE NECESITAS (se instala una sola vez)
+------------------------------------------
+1) Rust          -> https://rustup.rs  (opcion 1 por defecto)
+2) MSYS2         -> https://www.msys2.org
+   Despues de instalarlo, abre "MSYS2 MINGW64" (menu Inicio) y escribe:
+       pacman -S mingw-w64-x86_64-gcc
+   Esto deja el compilador en:  C:\msys64\mingw64\bin
+   (NO uses el GCC viejo de Dev-C++/TDM-GCC: falla con Rust)
+
+COMPILAR (forma facil)
+----------------------
+1) Abre la carpeta del proyecto (la que tiene Cargo.toml).
+2) Clic en la barra de direcciones, escribe powershell y Enter.
+3) Pega:
+       powershell -ExecutionPolicy Bypass -File .\compilador\compilar.ps1
+4) Al terminar se abre la carpeta con el programa:
+       target\x86_64-pc-windows-gnu\release\viking-download-manager.exe
+
+COMPILAR (forma manual)
+-----------------------
+En PowerShell, dentro de la carpeta del proyecto:
+
+    $env:PATH = "$env:USERPROFILE\.cargo\bin;C:\msys64\mingw64\bin;" + $env:PATH
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "gcc"
+    rustup target add x86_64-pc-windows-gnu
+    cargo build --release --target x86_64-pc-windows-gnu
+
+IMPORTANTE: las lineas de $env:PATH hay que repetirlas en cada
+ventana nueva de PowerShell (solo duran mientras esta abierta).
+
+PROBLEMAS COMUNES
+-----------------
+- "cargo no se reconoce"
+    Falta $env:USERPROFILE\.cargo\bin en el PATH (ya lo incluye el script),
+    o Rust no esta instalado.
+- "cannot find -lgcc_eh" o "dlltool.exe.dat"
+    Estas usando el GCC viejo (Dev-C++). Usa el de MSYS2.
+    Comprueba con:  gcc --version   (debe ser 13 o mayor)
+- Error raro de rutas
+    Mueve el proyecto a una carpeta corta, por ejemplo C:\vdm
+- Errores "error[E0...]" en src\*.rs
+    Son del codigo: abre un Issue en GitHub con el texto del error.
+- Para ver todo el error en un archivo:
+    cargo build --release --target x86_64-pc-windows-gnu 2>&1 | Out-File error.txt -Encoding utf8
+    notepad error.txt
+
+CODIGO FUENTE
+-------------
+https://github.com/MR-Rodolfo/vikingfileDownloadManager
+
+Autor: xyvenqorix  -  https://xyvenqorix.vercel.app

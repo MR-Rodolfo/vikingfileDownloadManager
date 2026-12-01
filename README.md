@@ -25,17 +25,20 @@ Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rá
 
 Para añadir otro sitio, agrega un resolvedor en `resolve()` de `src/downloader.rs`.
 
-## Compilar (Windows, toolchain GNU + TDM-GCC)
+## Compilar (Windows)
 
-Opción rápida: ejecuta `build.ps1` en PowerShell. O manualmente:
+Guía completa con solución de problemas: [`compilador/COMO_COMPILAR.txt`](compilador/COMO_COMPILAR.txt).
+
+**Requisitos (una sola vez):**
+1. [Rust](https://rustup.rs) (opción 1 por defecto).
+2. [MSYS2](https://www.msys2.org). Luego, en la terminal *MSYS2 MINGW64*: `pacman -S mingw-w64-x86_64-gcc`.
+
+> No uses el GCC viejo de Dev-C++/TDM-GCC: falla con Rust (`cannot find -lgcc_eh`, `dlltool`).
+
+**Compilar:** en PowerShell, dentro de la carpeta del proyecto:
 
 ```powershell
-rustup target add x86_64-pc-windows-gnu
-
-$env:PATH = "C:\Program Files (x86)\Embarcadero\Dev-Cpp\TDM-GCC-64\bin;" + $env:PATH
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "gcc"
-
-cargo build --release --target x86_64-pc-windows-gnu
+powershell -ExecutionPolicy Bypass -File .\compilador\compilar.ps1
 ```
 
 El ejecutable queda en:
@@ -44,7 +47,7 @@ El ejecutable queda en:
 target\x86_64-pc-windows-gnu\release\viking-download-manager.exe
 ```
 
-Requisitos: Rust (`rustup`) y un GCC para Windows con `windres` (TDM-GCC lo incluye). El icono se incrusta en el `.exe` automáticamente.
+El icono se incrusta en el `.exe` automáticamente.
 
 ## Estructura
 
@@ -56,6 +59,7 @@ src/downloader.rs  Motor de descarga (Range, pausa, cancelar, MediaFire)
 src/util.rs        Utilidades
 src/iconart.rs     Icono dibujado por código
 build.rs           Genera e incrusta el .ico y datos de versión
+compilador/        Script y guía paso a paso para compilar
 ```
 
 ## Notas
@@ -64,14 +68,14 @@ build.rs           Genera e incrusta el .ico y datos de versión
 - La lista de descargas no se guarda entre sesiones (por ahora).
 - Usa esta herramienta solo con contenido que tengas derecho a descargar.
 
-## Autor
+## Autores
 
-**xyvenqorix**
+**xyvenqorix** (creador)
 - GitHub: [MR-Rodolfo](https://github.com/MR-Rodolfo)
 - Web: <https://xyvenqorix.vercel.app>
 - Teléfono: 56639178
 
-Colaboración en el desarrollo: Claude (Anthropic).
+**Claude** (Anthropic): colaborador en el desarrollo. Ver [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Licencia
 
