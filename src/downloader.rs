@@ -1,6 +1,6 @@
 //! Motor de descarga: HTTP/HTTPS con reanudación (Range), pausa y cancelación.
-//! Incluye resolvedores para MediaFire y Mega (con descifrado), y delega los torrent/magnet
-//! en `torrent.rs`. Para soportar más sitios agrega una función en `resolve()`.
+//! Incluye resolvedores para MediaFire, Google Drive y Mega (con descifrado), y delega los
+//! torrent/magnet en `torrent.rs`. Para soportar más sitios agrega una función en `resolve()`.
 //!
 //! Si un enlace caduca (en cualquier sitio), la tarea pasa a `EXPIRED`; al reanudar se
 //! prueba otra vez y, si sigue caducado, pasa a `WAITING` (espera un enlace nuevo del
@@ -383,8 +383,119 @@ fn resolve(client: &Client, url: &str) -> Result<Resolved, String> {
         return Ok(Resolved { url: direct, mega: None, name: None });
     }
 
-    // Aquí se pueden añadir más sitios (Google Drive, etc.).
+    // Google Drive: el enlace ya viene convertido a drive.usercontent.google.com/download.
+    // En archivos grandes Drive muestra una página de aviso (antivirus); se lee su formulario
+    // y se continúa, igual que al pulsar «Descargar de todos modos» en el navegador.
+    if lower.contains("drive.usercontent.google.com/download") || lower.contains("drive.google.com/uc") {
+        let direct = resolve_drive(client, url)?;
+        return Ok(Resolved { url: direct, mega: None, name: None });
+    }
+
+    // Aquí se pueden añadir más sitios.
     Ok(Resolved { url: url.to_string(), mega: None, name: None })
+}
+
+/// Comprueba el enlace de Google Drive: si ya es el archivo, lo deja igual; si es la página de
+/// aviso de archivos grandes, devuelve el enlace de confirmación; si es privado o tiene el
+/// límite de descargas agotado, explica el motivo. No salta inicios de sesión ni límites.
+fn resolve_drive(client: &Client, url: &str) -> Result<String, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("No se pudo conectar con Google Drive: {e}"))?;
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403 | 404) {
+        return Err(format!(
+            "Google Drive: el archivo no existe o no es público (error {status}). \
+             Compártelo como «Cualquier persona con el enlace»."
+        ));
+    }
+    let is_html = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|c| c.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        // Ya es el archivo (la descarga real la hace el motor principal).
+        return Ok(url.to_string());
+    }
+    let html = resp
+        .text()
+        .map_err(|e| format!("No se pudo leer la respuesta de Google Drive: {e}"))?;
+    if let Some(u) = drive_confirm_url(&html) {
+        return Ok(u);
+    }
+    let low = html.to_lowercase();
+    if low.contains("too many users") || low.contains("demasiados usuarios") {
+        return Err("Google Drive: este archivo superó su límite de descargas por ahora. \
+                    Prueba más tarde o haz una copia en tu propio Drive."
+            .to_string());
+    }
+    if low.contains("accounts.google.com") || low.contains("sign in") || low.contains("iniciar sesi") {
+        return Err("Google Drive: el archivo no es público (pide iniciar sesión). \
+                    Compártelo como «Cualquier persona con el enlace»."
+            .to_string());
+    }
+    Err("Google Drive devolvió una página en lugar del archivo. Comprueba que esté \
+         compartido como «Cualquier persona con el enlace»."
+        .to_string())
+}
+
+/// Lee el formulario `download-form` de la página de aviso de Drive y arma el enlace de descarga.
+fn drive_confirm_url(html: &str) -> Option<String> {
+    let pos = html.find("download-form")?;
+    let tag_start = html[..pos].rfind("<form")?;
+    let tag_end = html[tag_start..].find('>')? + tag_start;
+    let form_end = html[tag_end..]
+        .find("</form>")
+        .map(|i| tag_end + i)
+        .unwrap_or(html.len());
+    let action = drive_attr(&html[tag_start..tag_end], "action")?;
+    // Solo se sigue si el formulario apunta a Google.
+    if !(action.starts_with("https://drive.usercontent.google.com/")
+        || action.starts_with("https://drive.google.com/")
+        || action.starts_with("https://docs.google.com/"))
+    {
+        return None;
+    }
+    let mut out = action;
+    let mut sep = if out.contains('?') { '&' } else { '?' };
+    let mut rest = &html[tag_end..form_end];
+    while let Some(i) = rest.find("<input") {
+        let after = &rest[i..];
+        let end = after.find('>').unwrap_or(after.len());
+        let tag = &after[..end];
+        if let (Some(n), Some(v)) = (drive_attr(tag, "name"), drive_attr(tag, "value")) {
+            out.push(sep);
+            sep = '&';
+            out.push_str(&url_encode_part(&n));
+            out.push('=');
+            out.push_str(&url_encode_part(&v));
+        }
+        rest = &after[end..];
+    }
+    Some(out)
+}
+
+/// Valor de un atributo HTML (`nombre="valor"`) dentro de una etiqueta.
+fn drive_attr(tag: &str, name: &str) -> Option<String> {
+    let key = format!("{name}=\"");
+    let i = tag.find(&key)? + key.len();
+    let end = tag[i..].find('"')? + i;
+    Some(tag[i..end].replace("&amp;", "&"))
+}
+
+fn url_encode_part(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
 }
 
 fn extract_mediafire(html: &str) -> Option<String> {
