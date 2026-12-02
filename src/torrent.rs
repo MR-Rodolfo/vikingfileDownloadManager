@@ -12,7 +12,9 @@
 use crate::downloader::{Outcome, Shared, CONNECTING, CTRL_CANCEL, CTRL_PAUSE, DOWNLOADING};
 use crate::util::percent_decode;
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session, TorrentStatsState};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Session, SessionOptions, TorrentStatsState,
+};
 use std::path::Path;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,6 +59,11 @@ fn rt() -> Result<&'static Runtime, String> {
 }
 
 /// Sesión compartida (se crea la primera vez que se necesita).
+///
+/// Por defecto la librería guarda un puerto UDP fijo para el DHT en un archivo global del PC;
+/// si otra copia de la app u otro programa de torrents ya lo usa, falla con el error 10048
+/// («Solo se permite un uso de cada dirección de socket»). Por eso se usa un puerto aleatorio
+/// y sin guardar. Si aun así falla, se reintenta sin DHT (solo trackers).
 fn session(dir: &Path) -> Result<Arc<Session>, String> {
     static SESSION: OnceLock<Arc<Session>> = OnceLock::new();
     static INIT: Mutex<()> = Mutex::new(());
@@ -67,9 +74,25 @@ fn session(dir: &Path) -> Result<Arc<Session>, String> {
     if let Some(s) = SESSION.get() {
         return Ok(s.clone());
     }
-    let s = rt()?
-        .block_on(Session::new(dir.to_path_buf()))
-        .map_err(|e| format!("No se pudo iniciar el motor torrent: {e:#}"))?;
+
+    let rt = rt()?;
+
+    let mut opts = SessionOptions::default();
+    if let Some(d) = opts.dht.as_mut() {
+        d.persistence = None;
+        d.port = None;
+    }
+    let s = match rt.block_on(Session::new_with_opts(dir.to_path_buf(), opts)) {
+        Ok(s) => s,
+        Err(e1) => {
+            let mut opts = SessionOptions::default();
+            opts.dht = None;
+            rt.block_on(Session::new_with_opts(dir.to_path_buf(), opts))
+                .map_err(|e2| {
+                    format!("No se pudo iniciar el motor torrent: {e1:#} | sin DHT: {e2:#}")
+                })?
+        }
+    };
     let _ = SESSION.set(s.clone());
     Ok(s)
 }
