@@ -24,6 +24,8 @@ eframe = { version = "=0.29.1", default-features = false, features = ["default_f
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 # Portapapeles
 arboard = { version = "3", default-features = false }
+# Selector de archivos del sistema (botón «Abrir .torrent»)
+rfd = { version = "0.15", default-features = false }
 # Mega: descifrado AES-128-CTR / CBC (Rust puro)
 aes = "0.8"
 ctr = "0.9"

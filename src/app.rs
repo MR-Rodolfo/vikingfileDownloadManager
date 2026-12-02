@@ -59,6 +59,29 @@ impl App {
         }
     }
 
+    /// Elige un archivo .torrent del equipo y lo añade a la cola.
+    fn pick_torrent_file(&self) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Torrent", &["torrent"])
+            .set_title("Elige un archivo .torrent")
+            .pick_file()
+        else {
+            return;
+        };
+        // Se guarda como file:/// (con %20 para los espacios) para que pase por el mismo flujo que los enlaces.
+        let path = p
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F");
+        let link = format!("file:///{path}");
+        if self.core.add_urls(&link) == 0 {
+            self.core.notify("No se pudo añadir ese archivo .torrent");
+        }
+    }
+
     fn card(&self, ui: &mut egui::Ui, s: &Snap) {
         let (label, color) = match s.state {
             QUEUED => ("En cola", AMBER),
@@ -118,6 +141,8 @@ impl App {
                     let info = match (&s.error, s.state) {
                         (Some(e), ERROR) => RichText::new(e.clone()).color(RED).small(),
                         (Some(e), EXPIRED) => RichText::new(e.clone()).color(AMBER).small(),
+                        // Mensajes de progreso mientras conecta (por ejemplo, buscando información del torrent).
+                        (Some(e), CONNECTING) => RichText::new(e.clone()).color(SKY).small(),
                         (_, WAITING) => RichText::new(format!(
                             "{} / {}",
                             fmt_bytes(s.downloaded),
@@ -248,8 +273,9 @@ impl App {
                 ui.label("Claude (Anthropic) - asistente de desarrollo");
                 ui.separator();
                 ui.label(RichText::new("Funciones").strong());
-                ui.label("- Torrent: enlaces magnet:?xt=urn: y archivos .torrent");
+                ui.label("- Torrent: enlaces magnet:?xt=urn: y archivos .torrent (también desde tu PC)");
                 ui.label("- Mega (mega.nz): archivos, con descifrado automático");
+                ui.label("- Google Drive, Dropbox, GitHub y Pixeldrain (archivos públicos)");
                 ui.label("- Enlaces directos HTTP/HTTPS con reanudación (también sin escribir https://)");
                 ui.label("- MediaFire (resolución automática del enlace)");
                 ui.label("- Detección de enlaces al copiar (Ctrl+C)");
@@ -288,17 +314,17 @@ impl eframe::App for App {
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 110.0).max(100.0);
+                let w = (ui.available_width() - 150.0).max(100.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut self.input)
-                        .desired_rows(2)
+                        .desired_rows(3)
                         .desired_width(w)
-                        .hint_text("Pega enlaces: http, magnet:?xt=urn:, mega.nz ... (uno por línea)"),
+                        .hint_text("Pega enlaces: http, magnet:?xt=urn:, mega.nz, drive.google.com ... (uno por línea)"),
                 );
                 ui.vertical(|ui| {
                     let add = egui::Button::new(RichText::new("Añadir").strong().color(Color32::WHITE))
                         .fill(ACCENT)
-                        .min_size(egui::vec2(90.0, 28.0));
+                        .min_size(egui::vec2(120.0, 28.0));
                     if ui.add(add).clicked() {
                         if self.core.add_urls(&self.input) > 0 {
                             self.input.clear();
@@ -306,7 +332,10 @@ impl eframe::App for App {
                             self.core.notify("No se encontró ningún enlace válido (http, magnet:, mega.nz...)");
                         }
                     }
-                    if ui.add(egui::Button::new("Limpiar").min_size(egui::vec2(90.0, 24.0))).clicked() {
+                    if ui.add(egui::Button::new("Abrir .torrent").min_size(egui::vec2(120.0, 24.0))).clicked() {
+                        self.pick_torrent_file();
+                    }
+                    if ui.add(egui::Button::new("Limpiar").min_size(egui::vec2(120.0, 24.0))).clicked() {
                         self.input.clear();
                     }
                 });
