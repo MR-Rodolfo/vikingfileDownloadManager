@@ -7,8 +7,9 @@ Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rá
 ## Características
 
 - Descargas con **barra de progreso**, velocidad y tiempo restante.
-- **Torrent / magnet** (`magnet:?xt=urn:...` y archivos `.torrent`).
+- **Torrent / magnet** (`magnet:?xt=urn:...` y archivos `.torrent`). El botón **Abrir .torrent** permite elegir un archivo `.torrent` de tu PC.
 - **Mega** (`mega.nz`), con descifrado automático.
+- **Google Drive, Dropbox, GitHub y Pixeldrain** (archivos públicos): el enlace de la página se convierte solo en enlace directo.
 - **MediaFire** y cualquier **enlace directo http/https**.
 - Reconoce enlaces **sin escribir `https://`** (`mega.nz/file/...`, `www.sitio.com/archivo.zip`).
 - **Detecta enlaces al copiar (Ctrl+C)** mientras la app está abierta y los agrega solos.
@@ -29,12 +30,18 @@ Gestor de descargas de escritorio para Windows, escrito en **Rust**: ligero, rá
 | MediaFire (`/file/...`) | Soportado (si MediaFire no pide captcha) |
 | Mega (archivos) | Soportado. Carpetas de Mega: pendiente |
 | Torrent / magnet | Soportado (solo descarga, sin seeding) |
-| Google Drive, Dropbox, etc. | Pendiente |
+| Archivo `.torrent` del equipo | Soportado (botón *Abrir .torrent*) |
+| Google Drive (archivos públicos) | Soportado. No funciona con archivos privados ni con los que piden iniciar sesión |
+| Dropbox (enlaces compartidos) | Soportado |
+| GitHub (`blob`, `raw`, releases) | Soportado |
+| Pixeldrain | Soportado |
+| Carpetas de Drive/Dropbox, y sitios que piden captcha, espera o inicio de sesión | No soportado |
 
-> Mega y torrent usan librerías externas y **aún están poco probadas**. Si algo falla, abre un Issue con el mensaje de error.
+> Mega, torrent y los enlaces de Drive/Dropbox/GitHub/Pixeldrain **aún están poco probados**. Si algo falla, abre un Issue con el mensaje de error.
 > Mega limita la transferencia por IP: si se agota, la app lo avisa y puedes reintentar más tarde.
+> La app no salta captchas ni inicios de sesión: solo descarga archivos que cualquiera puede bajar.
 
-Para añadir otro sitio, agrega un resolvedor en `resolve()` de `src/downloader.rs`.
+Para añadir otro sitio, agrega la conversión a enlace directo en `direct_link()` de `src/links.rs` (o un resolvedor en `resolve()` de `src/downloader.rs` si hace falta leer la página).
 
 ## Compilar (Windows)
 
@@ -71,7 +78,7 @@ src/manager.rs     Cola, control de tareas, guardado y monitor del portapapeles
 src/downloader.rs  Motor de descarga (Range, pausa, cancelar, MediaFire)
 src/mega.rs        Mega: API, clave y descifrado
 src/torrent.rs     Torrent/magnet (librqbit, opcional)
-src/links.rs       Reconocimiento de enlaces (http, magnet, Mega, sin https)
+src/links.rs       Reconocimiento de enlaces (http, magnet, Mega, sin https) y conversión a enlace directo (Drive, Dropbox, GitHub, Pixeldrain)
 src/persist.rs     Guardado del estado en disco
 src/util.rs        Utilidades
 src/iconart.rs     Icono dibujado por código
